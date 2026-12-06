@@ -5896,7 +5896,7 @@ pub(crate) fn settle_now(why: usize) {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = crate::submitlock::take(&host.submitted, crate::submitlock::SETTLE);
     drop(locking);
     host.settle(&mut submitted, why);
 }
@@ -9594,7 +9594,7 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::submitlock::take(&self.submitted, queue);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
