@@ -51,6 +51,10 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Writes every F10 setting to a shareable `.ini` (`super::share`).
+    Export,
+    /// Reads such a file, chosen in a dialog, and applies it.
+    Import,
     /// Starts the game again (two presses).
     Restart,
     /// Keyboard driving (takes effect after a restart).
@@ -77,7 +81,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -91,7 +95,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[
+            ("look.section.indicators", &["+advisor"]),
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+        ],
     ),
     (
         "look.tab.memory",
@@ -165,6 +176,12 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*export" {
+                                return Some(Item::Export);
+                            }
+                            if k == "*import" {
+                                return Some(Item::Import);
                             }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
@@ -267,7 +284,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart => {}
+        Item::Restart | Item::Export | Item::Import => {}
     }
 }
 
@@ -334,6 +351,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Export) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Import) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::start_import(s));
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -493,6 +520,16 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
+/// The text size kept in the menu's file, by its name (`small` when none).
+pub(super) fn text_name(s: &State) -> &'static str {
+    text_size(s).0
+}
+
+/// The names of the text sizes, the default first.
+pub(super) fn text_names() -> Vec<&'static str> {
+    TEXTS.iter().map(|t| t.0).collect()
+}
+
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -528,6 +565,22 @@ fn view(s: &State) -> View {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
                     values: style_words.to_vec(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Export => Line::Row {
+                    label: t("look.share.export.label").to_owned(),
+                    value: t("look.share.export.value").to_owned(),
+                    values: vec![t("look.share.export.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Import => Line::Row {
+                    label: t("look.share.import.label").to_owned(),
+                    value: t("look.share.import.value").to_owned(),
+                    values: vec![t("look.share.import.value").to_owned()],
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -651,6 +704,18 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Export) => (
+            t("look.share.export.label").to_owned(),
+            larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Import) => (
+            t("look.share.import.label").to_owned(),
+            t("look.share.import.about").to_owned(),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -691,7 +756,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") {
+            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") || o.key.starts_with("panel_") {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]

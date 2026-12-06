@@ -900,6 +900,7 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
     S_OK
@@ -928,6 +929,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     with_state(this, |host, state| {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);

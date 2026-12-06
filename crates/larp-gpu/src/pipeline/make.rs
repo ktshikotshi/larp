@@ -360,7 +360,9 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let preload = std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0");
+        // The same reading as the preload run's own check (`preload_asked`),
+        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }

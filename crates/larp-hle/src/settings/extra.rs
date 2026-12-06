@@ -63,7 +63,12 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
-    Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
+    Start {
+        key: "ds_triggers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_TRIGGERS"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -71,8 +76,49 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
         first: Some("LARP_FG_BACKEND"),
     },
-    Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
+    Start {
+        key: "panel_shown",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        first: None,
+    },
+    Start {
+        key: "panel_scale",
+        store: Store::Menu,
+        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
+        first: Some("LARP_PANEL_SCALE"),
+    },
+    Start {
+        key: "panel_corner",
+        store: Store::Menu,
+        values: &[
+            ("top-left", "look.corner.top_left"),
+            ("top-right", "look.corner.top_right"),
+            ("bottom-left", "look.corner.bottom_left"),
+            ("bottom-right", "look.corner.bottom_right"),
+        ],
+        first: Some("LARP_PANEL_CORNER"),
+    },
+    Start {
+        key: "panel_opacity",
+        store: Store::Menu,
+        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        first: Some("LARP_PANEL_OPACITY"),
+    },
+    Start {
+        key: "panel_color",
+        store: Store::Menu,
+        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
+        first: Some("LARP_PANEL_COLOR"),
+    },
+    Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
     Start {
         key: "display_mode",
         store: Store::Menu,
@@ -185,11 +231,21 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if o.key == "panel_shown" {
+        // (What shows now: F9 changes it too.)
+        return larp_gpu::overlay::perf::size() as usize;
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
+    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+}
+
+/// The value an option has when the file has none: the first, but for the panels' size, whose
+/// default (100 %) is in the middle so that smaller sizes come before it.
+fn default_of(o: &Start) -> usize {
+    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -213,13 +269,25 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if o.key == "panel_shown" {
+        // At once and not kept: the panel at the start is `perf_overlay`'s.
+        larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
+        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        return;
+    }
     match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
+        Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
+    }
+    if o.key.starts_with("panel_") {
+        // At once: the panels read it at their next painting.
+        larp_gpu::overlay::panels::set(o.key, value);
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
@@ -332,6 +400,7 @@ pub(super) fn restart() -> bool {
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
+            crate::modules::gameinput::shutdown();
             std::process::exit(0);
         }
         Err(e) => {
