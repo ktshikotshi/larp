@@ -69,6 +69,51 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -295,7 +340,55 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
+    if o.key == "ds_trigger_strength" {
+        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_lightbar" {
+        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_haptics" {
+        let now = crate::modules::gameinput::set_dualsense_haptics(value);
+        println!(
+            "settings       menu: ds_haptics -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
+        return;
+    }
+    if o.key == "haptics_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+        }
+        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+}
+
+/// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
+/// mode is kept as the menu's row keeps it, so the row shows what is on the
+/// screen and the next start opens in it. Nothing is kept while the
+/// environment or the command line fixes the option, as it goes first at the
+/// next start anyway.
+pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
+    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
+        return;
+    };
+    if fixed(i) {
+        return;
+    }
+    let o = &STARTS[i];
+    let wanted = if borderless { "borderless" } else { "windowed" };
+    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
+    if current(s, i) == to {
+        return;
+    }
+    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -527,6 +620,42 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    /// Alt+Enter keeps the mode it switched to in the menu's file, the way
+    /// the menu's row does: borderless written, windowed (the default) taken
+    /// out, and a switch to what is already kept writes nothing.
+    #[test]
+    fn alt_enter_keeps_the_display_mode_for_the_next_start() {
+        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
+            return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let kept = |s: &State| menu::value(s, "display_mode");
+        alt_enter_switched(&mut s, true);
+        let after_on = kept(&s);
+        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        alt_enter_switched(&mut s, true);
+        let after_again = kept(&s);
+        alt_enter_switched(&mut s, false);
+        let after_off = kept(&s);
+        let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_on.as_deref(), Some("borderless"));
+        assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
+        assert_eq!(after_again.as_deref(), Some("borderless"));
+        assert_eq!(after_off, None);
+        assert!(!file_off.contains("display_mode"), "{file_off:?}");
     }
 
     #[test]
