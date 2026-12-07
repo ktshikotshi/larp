@@ -492,6 +492,9 @@ fn warn(kind: Warn, what: impl FnOnce() -> String) {
 /// itself stops at a breakpoint. Said, then the process stops.
 fn unreached(address: u64, what: &str) -> ! {
     tracing::error!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping");
+    // Reached after a lost device too (a level that could not be read back): the submitting
+    // thread gets the time to log the removal (device-removed data) and end the run itself.
+    std::thread::sleep(std::time::Duration::from_secs(5));
     std::process::abort()
 }
 

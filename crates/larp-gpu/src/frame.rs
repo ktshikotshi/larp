@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -34,6 +34,21 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+        }
+        on
+    })
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -53,19 +68,62 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    REQUESTED_US.store(u64::try_from(interval.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    let selected = selected_interval(interval);
+    tracing::info!(?interval, ?selected, "frame interval: requested and selected");
+    start_clock(selected);
     S_OK
+}
+
+/// The interval the title last asked for, in microseconds (0: none yet).
+static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
+/// The frame-rate cap of the title's settings as last applied (the F10
+/// menu's or `settings.ini`'s `frame_rate`), 0 before any.
+static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
+
+/// A cap above 60 frames a second, if one is asked for: `LARP_FRAME_RATE`
+/// when set (it fixes the setting), else the settings' `frame_rate`.
+fn rate_above_sixty() -> Option<u32> {
+    std::env::var("LARP_FRAME_RATE")
+        .ok()
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .or_else(|| Some(SETTING_RATE.load(Ordering::Relaxed)))
+        .filter(|rate| (61..=1000).contains(rate))
+}
+
+/// The clock's interval for a requested one. The title still requests a
+/// 60 Hz device clock with a higher setting; requests for longer intervals,
+/// such as a 30 Hz sequence, are kept.
+fn selected_interval(interval: Duration) -> Duration {
+    rate_above_sixty()
+        .filter(|_| interval <= SIXTIETH)
+        .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate))
+}
+
+/// The clock runs at `interval` from now, after the last tick handed out.
+fn start_clock(interval: Duration) {
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *clock() = Some(Clock { start: Instant::now(), interval, first });
+}
+
+/// The title's settings applied a frame-rate cap of `rate` frames a second
+/// (`frame_rate`, field 0x660). The title keeps asking for a 60 Hz device
+/// clock whatever its cap, so a cap of 120 or 240 takes effect here: the
+/// clock is set again from the interval the title asked for.
+pub fn setting_rate(rate: u32) {
+    if SETTING_RATE.swap(rate, Ordering::Relaxed) == rate {
+        return;
+    }
+    let requested = REQUESTED_US.load(Ordering::Relaxed);
+    if requested == 0 {
+        return; // set_interval has not run yet; it reads the rate then.
+    }
+    let interval = Duration::from_micros(requested);
+    let selected = selected_interval(interval);
+    if clock_interval() != selected {
+        tracing::info!(rate, ?interval, ?selected, "frame interval: the settings' frame-rate cap changed");
+        start_clock(selected);
+    }
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
@@ -146,7 +204,16 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
+    let even = origin && even_pacing() && limit >= clock_interval();
+    if even {
+        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
+        // began, or at once if it is late, but never sooner. On the grid a late frame is
+        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
+        // 33 ms cap), which frame generation shows as a judder.
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+    } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -159,6 +226,14 @@ pub(crate) extern "system" fn wait(
     } else {
         std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // The begin kept on the even schedule when on time (the sleep's few hundred
+            // microseconds over do not add up), moved to now when late.
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let target = begun.map_or(now, |b| b + clock_interval());
+            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

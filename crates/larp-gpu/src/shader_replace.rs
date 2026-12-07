@@ -256,14 +256,38 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// These portable lighting replacements embed the 1M-slot heap's null
+/// and shared-CBV slots. Use the translation on a wider heap unless a
+/// replacement compiled for that layout is available.
+fn needs_wide_lighting_variant(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0873f80dd84a3c5c"
+            | "32ed072b9f845048"
+            | "3592426e3e9142d8"
+            | "36f04a4ed0ad1d9b"
+            | "b58eb3ca6ee46427"
+            | "f22a76fcb967ee59"
+            | "f607780aa8e502d0"
+    )
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
 }
 
-fn pick_heap_variant(file: &File) -> Option<&File> {
+/// The build of a replacement for the host's view heap. Every 1M-slot build
+/// has the portable heap's null, title-end and heap-view slots built in, so on
+/// the wide heap (`LARP_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
+/// usable: without one the program is the translation's, as on `main`.
+fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        if file.wide.is_none() {
+            let lighting = needs_wide_lighting_variant(hash);
+            tracing::debug!(hash, stage, lighting, "shader replacement: no wide-heap build, the translation is used");
+        }
         return file.wide.as_deref();
     }
     Some(file)
@@ -271,7 +295,7 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -329,14 +353,6 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// Active replacements that cannot be used with the wide descriptor heap.
-pub(super) fn missing_wide_variants() -> usize {
-    FOLDER
-        .get()
-        .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
-}
-
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
@@ -383,9 +399,17 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    // Profiles can keep the translated game shaders for replacements that
+    // are incompatible with their host descriptor layout.
+    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+    let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.retain(|path| {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
+    });
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
@@ -938,8 +962,8 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
-    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+    let o3_variant = pick_heap_variant(hash, stage, base);
+    let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let host_info = crate::host::host();

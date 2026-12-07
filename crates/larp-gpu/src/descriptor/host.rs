@@ -312,15 +312,20 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
+        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
+        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
+        // those slots so lighting & RT shadows read garbage and rendered pitch black!
+        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+        let uncapped = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let views = if uncapped && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
-            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -4187,9 +4192,6 @@ fn give_back<T>(
 mod tests {
     use super::*;
 
-    /// Typed buffer views of integer formats are marked in the table of
-    /// strides; float, normalized, raw and structured ones are not, and the
-    /// mark leaves the stride as it was. (After cool_fox 9a6c829d6.)
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};

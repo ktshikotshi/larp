@@ -23,7 +23,8 @@
 //!
 //! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then refused again).
+//! from one that does not (a view ending past 4 GiB is then made null, as on
+//! any device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -38,6 +39,9 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+/// The last byte a view by element may end at on Microsoft's runtime (measured: a raw view
+/// ending at 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not; see the module notes).
+const LIMIT: u64 = 0xFFFF_FFC0;
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -124,6 +128,31 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
+        // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
+        // module notes); on such a device it removed the device or left a view that faulted.
+        // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
+        // by element anywhere in the buffer (module notes), so it is made as before there.
+        // (From iceboerg00/larp-amd 05e41403.)
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    end = format_args!("{end:#x}"),
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+                );
+            });
+            // SAFETY: a null view of the same kind into a slot of a heap of ours.
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+            crate::shows::wrote(at, None, "as a null buffer view");
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
